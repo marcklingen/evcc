@@ -105,66 +105,137 @@ render: |
     source: sunspec
     {{- include "modbus" . | indent 2 }}
     value: 802:SoC # 802 battery control
+  # the sequence hides the switch, so the modes are declared here
+  batterymodes: ["normal", "holddischarge"{{ if .maxchargepower }}, "charge"{{ end }}, "holdcharge"{{ if .maxdischargepower }}, "discharge"{{ end }}]
   batterymode:
     source: watchdog
     timeout: {{ .watchdog }} # re-write at timeout/2
     defer: true # make sure timeouts are followed on update
     reset: 1 # reset watchdog on normal
     set:
-      source: switch
-      switch:
-      - case: 1 # normal
-        set:
-          source: sleep
-          duration: 0s # no-op
-      - case: 2 # holddischarge
-        set:
-          source: const
-          value: 0 # W
-          set:
+      source: sequence
+      set:
+      # 1040=0 can leave inverter standby draw on the battery. Raise min SoC to the live SoC while holding.
+      # 1042 is volatile and is rewritten with the watchdog. Other modes keep the Modbus session alive, so restore it when the hold ends.
+      - source: js
+        in:
+        - name: soc
+          type: float
+          config:
+            source: sunspec
+            {{- include "modbus" . | indent 10 }}
+            value: 802:SoC
+        - name: minsoc
+          type: float
+          config:
             source: modbus
             {{- include "modbus" . | indent 10 }}
             register:
-              address: 1040 # Battery max. discharge power limit, absolute [W]
-              type: writemultiple
-              encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
-      {{- if .maxchargepower }}
-      - case: 3 # charge
-        set:
-          source: const
-          value: -{{ .maxchargepower }} # W
+              address: 1042 # Minimum SOC
+              type: holding
+              encoding: float32
+              wordorder: {{ .endianness }}
+        script: |
+          if (typeof holding === "undefined") {
+            holding = false;
+            holdSoc = 0;
+            savedMinSoc = 0;
+          }
+          if (batteryMode === 2) {
+            if (!(soc >= 0 && soc <= 100)) {
+              throw "invalid soc";
+            }
+            if (!holding) {
+              if (!(minsoc >= 0 && minsoc <= 100)) {
+                throw "invalid min soc";
+              }
+              savedMinSoc = minsoc;
+              holdSoc = soc;
+              holding = true;
+            } else if (soc > holdSoc) {
+              holdSoc = soc;
+            }
+            if (holdSoc < savedMinSoc) {
+              holdSoc = savedMinSoc;
+            }
+            parseInt(holdSoc);
+          } else if (holding) {
+            holding = false;
+            parseInt(savedMinSoc);
+          } else {
+            parseInt(-1);
+          }
+        out:
+        - name: minsoc
+          type: int
+          config:
+            source: switch
+            switch:
+            - case: -1
+              set:
+                source: sleep
+                duration: 0s
+            default:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 1042 # Minimum SOC
+                type: writemultiple
+                encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
+      - source: switch
+        switch:
+        - case: 1 # normal
           set:
-            source: modbus
-            {{- include "modbus" . | indent 10 }}
-            register:
-              address: 1034 # Battery charge power (DC) setpoint, absolute [W]
-              type: writemultiple
-              encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
-      {{- end }}
-      - case: 4 # holdcharge
-        set:
-          source: const
-          value: 0 # W
+            source: sleep
+            duration: 0s # no-op
+        - case: 2 # holddischarge
           set:
-            source: modbus
-            {{- include "modbus" . | indent 10 }}
-            register:
-              address: 1038 # Battery max. charge power limit, absolute [W]
-              type: writemultiple
-              encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
-      {{- if .maxdischargepower }}
-      - case: 5 # discharge (forced feed-in arbitrage)
-        set:
-          source: const
-          value: {{ .maxdischargepower }} # W
+            source: const
+            value: 0 # W
+            set:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 1040 # Battery max. discharge power limit, absolute [W]
+                type: writemultiple
+                encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
+        {{- if .maxchargepower }}
+        - case: 3 # charge
           set:
-            source: modbus
-            {{- include "modbus" . | indent 10 }}
-            register:
-              address: 1034 # Battery charge power (DC) setpoint, absolute [W]
-              type: writemultiple
-              encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
-      {{- end }}
+            source: const
+            value: -{{ .maxchargepower }} # W
+            set:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 1034 # Battery charge power (DC) setpoint, absolute [W]
+                type: writemultiple
+                encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
+        {{- end }}
+        - case: 4 # holdcharge
+          set:
+            source: const
+            value: 0 # W
+            set:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 1038 # Battery max. charge power limit, absolute [W]
+                type: writemultiple
+                encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
+        {{- if .maxdischargepower }}
+        - case: 5 # discharge (forced feed-in arbitrage)
+          set:
+            source: const
+            value: {{ .maxdischargepower }} # W
+            set:
+              source: modbus
+              {{- include "modbus" . | indent 12 }}
+              register:
+                address: 1034 # Battery charge power (DC) setpoint, absolute [W]
+                type: writemultiple
+                encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
+        {{- end }}
   capacity: # nameplate rating, a configured value overrides it
     source: fallback
     value: {{ .capacity }}
