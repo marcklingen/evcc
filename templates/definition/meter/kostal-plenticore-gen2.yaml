@@ -105,21 +105,19 @@ render: |
     source: sunspec
     {{- include "modbus" . | indent 2 }}
     value: 802:SoC # 802 battery control
-  {{- if gt (int .minsoc) 0 }}
   # the sequence hides the switch, so the modes are declared here
   batterymodes: ["normal", "holddischarge"{{ if .maxchargepower }}, "charge"{{ end }}, "holdcharge"{{ if .maxdischargepower }}, "discharge"{{ end }}]
-  {{- end }}
   batterymode:
     source: watchdog
     timeout: {{ .watchdog }} # re-write at timeout/2
     defer: true # make sure timeouts are followed on update
     reset: 1 # reset watchdog on normal
     set:
-      {{- if gt (int .minsoc) 0 }}
       source: sequence
       set:
+      {{- if gt (int .minsoc) 0 }}
       # 1040=0 can leave inverter standby draw on the battery. Raise min SoC to the live SoC while holding.
-      # Restore the configured minsoc when the hold ends, including after a restart that lost the in-memory hold state.
+      # Restore the configured minsoc when the hold ends, and once after startup if the first mode is not holddischarge.
       - source: js
         in:
         - name: soc
@@ -128,16 +126,6 @@ render: |
             source: sunspec
             {{- include "modbus" . | indent 10 }}
             value: 802:SoC
-        - name: limitSoc
-          type: float
-          config:
-            source: modbus
-            {{- include "modbus" . | indent 10 }}
-            register:
-              address: 1042 # Minimum SOC
-              type: holding
-              encoding: float32
-              wordorder: {{ .endianness }}
         script: |
           var configuredMinSoc = {{ int .minsoc }};
           if (typeof holding === "undefined") {
@@ -159,18 +147,11 @@ render: |
             if (holdSoc < configuredMinSoc) {
               holdSoc = configuredMinSoc;
             }
-            parseInt(holdSoc);
-          } else if (holding) {
+            parseInt(Math.ceil(holdSoc));
+          } else if (holding || !started) {
             holding = false;
             started = true;
             parseInt(configuredMinSoc);
-          } else if (!started) {
-            started = true;
-            if (limitSoc > configuredMinSoc) {
-              parseInt(configuredMinSoc);
-            } else {
-              parseInt(-1);
-            }
           } else {
             parseInt(-1);
           }
@@ -191,12 +172,9 @@ render: |
                 address: 1042 # Minimum SOC
                 type: writemultiple
                 encoding: {{ if (eq .endianness "big") }}float32{{ else }}float32s{{ end }}
+      {{- end }}
       - source: switch
         switch:
-      {{- else }}
-      source: switch
-      switch:
-      {{- end }}
         - case: 1 # normal
           set:
             source: sleep
